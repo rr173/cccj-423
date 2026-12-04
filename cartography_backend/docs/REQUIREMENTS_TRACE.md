@@ -54,3 +54,6 @@
 | 提供可本地运行入口和复跑用例 | `carto.distribution.cli`、`carto.distribution.demo`、`scripts/run_distribution_demo.sh`、`examples/distribution-manifest.json` | `scripts/run_distribution_demo.sh` 冒烟通过；33 个 unittest |
 | 信封/流水防篡改、防伪造、防错考试 | `handoff.py` 与 bundle 的 sha256 校验和 + HMAC；`HandoffRejected/BundleRejected` | `test_tampered_envelope_is_rejected`、`test_forged_hmac_is_rejected`、`test_wrong_exam_envelope_rejected`、`test_bundle_with_bad_checksum_is_rejected` |
 
+## 判卷/勘误/复核/成绩发布对照
+
+见 [`docs/GRADING_TRACE.md`](GRADING_TRACE.md)。

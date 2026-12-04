@@ -143,6 +143,12 @@ CREATE TABLE IF NOT EXISTS anomalies (
     detail TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS grading_questions (
+    question_no TEXT PRIMARY KEY,
+    full_score INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL,
+    registered_at TEXT NOT NULL
+);
 """
 
 
@@ -1047,6 +1053,35 @@ class Academy:
         ]
         result["issued_count"] = len(events)
         return result
+
+    def confirmed_issuance(self, roll_no: str) -> dict[str, Any] | None:
+        """Return the confirmed issuance for a roll, or ``None``.
+
+        Grading is only allowed against a roll that academic affairs has
+        confirmed as actually issued to a specific student.  A ``PENDING_REVIEW``
+        or anomalous issuance deliberately yields ``None`` here.
+        """
+        registered = self._conn.execute(
+            "SELECT * FROM rolls WHERE roll_no=?", (roll_no,)
+        ).fetchone()
+        row = self._conn.execute(
+            """
+            SELECT i.student_id, i.roll_no, i.issue_no, i.map_edition_id
+              FROM issuance_state i
+              JOIN rolls r ON r.roll_no = i.roll_no
+             WHERE i.roll_no = ? AND i.state = ?
+            """,
+            (roll_no, STATE_CONFIRMED),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "student_id": row["student_id"],
+            "roll_no": row["roll_no"],
+            "issue_no": row["issue_no"],
+            "map_edition_id": row["map_edition_id"],
+            "registered_roll": dict(registered) if registered is not None else None,
+        }
 
     def list_students(self) -> list[dict[str, Any]]:
         rows = self._conn.execute(

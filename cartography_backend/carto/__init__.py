@@ -17,6 +17,9 @@ from .pagers import CrashPlan, Pager
 # Offline paper distribution / room handoff subsystem.
 from .distribution import Academy, HandoffEnvelope, RoomNode
 
+# Post-exam grading, errata, review rounds and result publication.
+from .grading import GradingService
+
 __all__ = [
     "ControlPlane",
     "ExamBuilder",
@@ -36,6 +39,7 @@ __all__ = [
     "Academy",
     "RoomNode",
     "HandoffEnvelope",
+    "GradingService",
 ]
 
 __version__ = "0.1.0"

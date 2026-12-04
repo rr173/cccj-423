@@ -3,4 +3,5 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-PYTHONPATH="$ROOT" python3 -m carto.cli serve --root "${CARTO_DATA:-./cartodata}" --host "${CARTO_HOST:-127.0.0.1}" --port "${CARTO_PORT:-8000}" "$@"
+PYTHONPATH="$ROOT" exec python3 -m carto.cli serve --root "${1:-./cartodata}" \
+  --host "${2:-127.0.0.1}" --port "${3:-8000}"

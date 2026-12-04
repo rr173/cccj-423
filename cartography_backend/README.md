@@ -27,14 +27,25 @@ cd /workspace/cartography_backend
 ./scripts/run_distribution_demo.sh
 PYTHONPATH=. python3 -m carto.distribution.demo
 
+# 判卷 + 勘误 + 复核 + 成绩发布（叙事演示 + CLI 全链路，纯本地、可复跑）
+./scripts/run_grading_demo.sh
+PYTHONPATH=. python3 -m carto.grading_demo
+
 # 全部测试（连续运行 5 次也已验证无并发 flake）
 ./scripts/run_tests.sh
 
 # 启动 HTTP 后台
 ./scripts/serve.sh
+# 判卷/成绩发布 HTTP 后台（同一数据根，另含模拟纸卷发卷端点）
+./scripts/serve_grading.sh ./distdata
 # 或：
 PYTHONPATH=. python3 -m carto.cli serve --root ./cartodata --host 127.0.0.1 --port 8000
+PYTHONPATH=. python3 -m carto.grading_server --root ./distdata --port 8010
 ```
+
+判卷服务要求数据根已由发卷子系统完成登记与发卷确认（可用 `room issue` 模拟纸卷实发，
+再 `room export` + `academy ingest` 让教务确认）；`room issue` 同样强制
+“本考场负责/印发号相符/纸卷在本考场/未发出且学生未领卷”。
 
 不安装任何第三方依赖。测试使用临时目录，不会修改项目外数据。
 
@@ -237,12 +248,16 @@ carto/
   demo.py         可运行的完整教学叙事
   distribution/   断网考场发卷、换场交接、教务事后核对
     room.py       每考场独立 SQLite：发卷/换场/接收/幂等/流水
-    academy.py    教务独立库：乱序摄入、待核->确认、异常对账
+    academy.py    教务独立库：乱序摄入、待核->确认、异常对账、已确认发卷查询
     handoff.py    签名交接信封（sha256 + HMAC）与文件读写
     cli.py        academy/room 命令行入口
     demo.py       可复跑的离线端到端叙事
-    errors.py     发卷/交接领域错误
-tests/            unittest 测试（地图后台 14 个 + 发卷子系统 33 个）
+    errors.py     发卷/交接/判卷领域错误
+  grading.py       判卷、勘误历史、复核轮次、成绩批次与发布快照
+  grading_cli.py   questions/sheet/rule/review/score/batch/publish/publication
+  grading_server.py 判卷与成绩发布 JSON HTTP API（含模拟纸卷发卷端点）
+  grading_demo.py 纸卷录入 -> 判卷 -> 勘误 -> 复核 -> 发布 的可复跑叙事
+tests/            unittest 测试（地图后台 14 + 发卷 33 + 判卷/发布 28）
 scripts/          测试、演示、服务启动脚本
 ```
 
@@ -323,6 +338,97 @@ PYTHONPATH=. python3 -m carto.distribution.cli --root ./distdata academy summary
 ```
 
 完整可复跑脚本：[`scripts/run_distribution_demo.sh`](scripts/run_distribution_demo.sh)；叙事演示：`python3 -m carto.distribution.demo`。
+
+## 判卷、勘误、复核与成绩发布（`carto.grading`）
+
+在发卷子系统之上新增**判卷与成绩发布**服务，考核点与题目原文逐句对应。数据与教务库同目录（`<root>/academy/grading.db`），只使用标准库 `sqlite3`。
+
+### 概念与约束
+
+- **题号/满分**：教务登记固定题号目录，每题有整数满分。
+- **原始答卷**：教务录入卷号及逐题的**格号答案**，允许空答（`null`/空串即未答）。
+  - 同一卷号的原始答卷**只登记一次**；原样重送（同内容）取回已有登记（`replayed=True`，不依赖调用方编号）；内容不同直接 `AnswerSheetConflict`。
+  - 答卷可以先到；只有在教务端**确认该卷实际发给了某名学生**后（`issuance_state=CONFIRMED`），才按该笔发卷的**学生、印发号、钉住地图版**出分。未确认/待核/异常一律 `IssuanceNotConfirmed` / `PublicationNotReady`。
+- **评分规则**：每个 `印发号 + 地图版` 独立一套规则；规则为不同格号规定 `0..满分` 的整数得分，未列出的格号与空答计 0。
+  - 「改正地图本身」不会改已印纸卷的判分依据：规则挂在印发号钉住的地图版上，与新地图补正完全解耦。
+  - 教务可更正**现有题的满分与格号给分关系**；每个更正生成一条不可变 `erratum`，旧规则仍可按 `rule_id` 查出（`rule show --rule-id ...`、`rule history`、`rule errata`）。
+- **复核轮次**：老师就一份答卷的某一题提出复核，轮次快照展示**原答案、当时满分、当时自动给分**；教务可裁定 `0..满分` 的整数分作为该题实际得分。
+  - 同一卷同一题同时只能有**一轮待裁定**（`ReviewAlreadyPending`）；已有效裁定的题不能再提（`ReviewAlreadyDecided`）。
+  - 任一题存在待裁定/待重开复核时**不能出正式成绩**（`QuestionPendingReview`）；未申请复核的题按现行规则自动给分。
+- **勘误使复核失效（含“即使改回原样”）**：若复核轮次**开启后**有任何勘误曾改变该题满分，或改变该原始答案当时的自动得分，则该轮裁定作废（`VOIDED`）；未完成的裁定也不能迟到生效（`ReviewNeedsReopen`）。即使后续勘误把规则改回原值，作废状态也不会复活——必须 `review reopen` 基于**现行规则**重开并裁定。
+  - 只改了该题**其他答案**的给分时，本答卷的复核保持有效；与该题无关的勘误也不影响。
+- **发布**：发布时指定本场一批卷号，**全部能出分**才能发布（缺答卷/缺已确认发卷/缺规则/待裁定 → 拒绝）。
+  - 每个发布编号冻结该批学生与卷号、逐题分项与总分、每题采用的 `rule_id`/`rule_version` 及复核 `round_id`/裁定分，并用 sha256 校验；发布后按编号可永久查回原快照，后续规则/复核变化不改写它。
+  - 准备一批可**分次**追加（`batch prepare` 多次），期间仍受理规则更正与复核。
+  - 发布**默认严格**：在同一锁内按**现行依据**重算整批并与准备时依据比对，任何**生效且相关**的变化都拒绝发布（`PublicationBasisChanged`），绝不把不同时间的依据拼成一批；`--allow-changed-basis` 则显式接受现行依据并**整批一致**地使用。与本批无关（其他卷号/其他印发号/其他答案）的更正与复核不会阻止发布。
+- **持久化**：`grading.db` 与教务 `academy.db` 均为 WAL + `synchronous=FULL`；重启后上一发布编号仍可查询，**未发布的准备批次**不可见（只能按 `batch_id` 查准备状态）。
+
+### 判卷子系统 CLI
+
+```bash
+# 0) 先用发卷子系统模拟纸卷实发，并让教务确认发卷（判卷的前提）
+PYTHONPATH=. python3 -m carto.distribution.cli --root ./distdata academy provision \
+  --manifest examples/distribution-manifest.json --secret local-secret
+PYTHONPATH=. python3 -m carto.distribution.cli --root ./distdata room issue --room R1 \
+  --caller-ref I1 --student-id S-001 --issue-no PRINT-2026-A --roll-no P-A-001
+#   ... room export / academy ingest（见发卷子系统 CLI）
+
+# 1) 题目目录 + 原始答卷（允许空答；同卷只登记一次）
+PYTHONPATH=. python3 -m carto.grading_cli --root ./distdata questions --spec 'Q1:5,Q2:4,Q3:3'
+PYTHONPATH=. python3 -m carto.grading_cli --root ./distdata sheet register \
+  --roll-no P-A-001 --answers '{"Q1":"7","Q2":"8","Q3":null}'
+
+# 2) 每个印发号+地图版一套规则；未列格号与空答计零分
+PYTHONPATH=. python3 -m carto.grading_cli --root ./distdata rule create \
+  --issue-no PRINT-2026-A --edition v0 \
+  --mappings '{"Q1":{"7":5,"8":2},"Q2":{"8":4},"Q3":{"10":3}}'
+
+# 3) 复核 -> 裁定；勘误后旧裁定作废，须重开
+PYTHONPATH=. python3 -m carto.grading_cli --root ./distdata review request \
+  --roll-no P-A-001 --question Q2
+PYTHONPATH=. python3 -m carto.grading_cli --root ./distdata review decide \
+  --round-id RVW-P-A-001-Q2-r1 --score 4 --by teacher
+PYTHONPATH=. python3 -m carto.grading_cli --root ./distdata rule correct \
+  --issue-no PRINT-2026-A --edition v0 --full-scores '{"Q2":5}' --note "Q2 满分更正"
+PYTHONPATH=. python3 -m carto.grading_cli --root ./distdata rule show \
+  --rule-id RULE-PRINT-2026-A-v0-v1
+PYTHONPATH=. python3 -m carto.grading_cli --root ./distdata review reopen \
+  --round-id RVW-P-A-001-Q2-r1
+
+# 4) 逐题自查（可见非正式）、分次准备、发布、按发布编号查回
+PYTHONPATH=. python3 -m carto.grading_cli --root ./distdata score --roll-no P-A-001
+PYTHONPATH=. python3 -m carto.grading_cli --root ./distdata batch prepare \
+  --publication-no PUB-A-2026-1 --rolls P-A-001
+PYTHONPATH=. python3 -m carto.grading_cli --root ./distdata publish \
+  --publication-no PUB-A-2026-1
+PYTHONPATH=. python3 -m carto.grading_cli --root ./distdata publication \
+  --publication-no PUB-A-2026-1
+```
+
+完整可复跑脚本：[`scripts/run_grading_demo.sh`](scripts/run_grading_demo.sh)（叙事 + CLI 全链路）；叙事演示：`python3 -m carto.grading_demo`。
+
+### 判卷 HTTP API（`carto.grading_server`，默认 :8010）
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| GET | `/health` | 健康检查 |
+| GET/POST | `/api/questions` | 题目目录 / 登记题目 |
+| POST | `/api/answer-sheets` | 登记原始答卷（同卷一次；同内容重送返回原登记） |
+| GET | `/api/answer-sheets/{roll}` | 查原始答卷 |
+| POST | `/api/rules` | 建规则（印发号+地图版） |
+| POST | `/api/rules/{issue}/{edition}/corrections` | 勘误（保留旧规则） |
+| GET | `/api/rules/{rule_id}`、`/api/rules/{issue}/{edition}` | 旧/现行规则 |
+| GET | `/api/errata`、`/api/errata/{id}` | 勘误记录 |
+| POST | `/api/reviews` | 提复核（快照原答案/满分/自动给分） |
+| GET | `/api/reviews/{roll}`、`/api/reviews/round/{id}` | 复核轮次 |
+| POST | `/api/reviews/round/{id}/decide` | 裁定 `0..满分` 整数分 |
+| POST | `/api/reviews/round/{id}/reopen` | 基于现行规则重开被作废轮次 |
+| GET | `/api/scores/{roll}` | 逐题自查（待裁定也可查看） |
+| POST | `/api/batches` | 创建/追加准备批次 |
+| POST | `/api/publications` | 发布一批成绩（默认严格依据一致） |
+| GET | `/api/publications/{no}`、`/api/batches/{id}` | 按发布编号查回 / 查准备批次 |
+| GET | `/api/students/confirmed-issuance?roll_no=` | 教务已确认发卷（判卷门槛） |
+| POST | `/api/rooms/{issue,transfer,receive,export}`、`/api/academy/ingest` | 模拟纸卷发卷与上交流水 |
 
 ## 实现边界
 
