@@ -1,0 +1,2 @@
+# This reference backend uses only the Python 3.11+ standard library.
+# No third-party packages are required for tests, CLI, or HTTP server.
