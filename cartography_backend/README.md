@@ -31,6 +31,10 @@ PYTHONPATH=. python3 -m carto.distribution.demo
 ./scripts/run_grading_demo.sh
 PYTHONPATH=. python3 -m carto.grading_demo
 
+# 补测预约 + 联组改签 + 到场办理（叙事演示 + CLI 全链路，纯本地、可复跑）
+./scripts/run_makeup_demo.sh
+PYTHONPATH=. python3 -m carto.makeup_demo
+
 # 全部测试（连续运行 5 次也已验证无并发 flake）
 ./scripts/run_tests.sh
 
@@ -38,9 +42,12 @@ PYTHONPATH=. python3 -m carto.grading_demo
 ./scripts/serve.sh
 # 判卷/成绩发布 HTTP 后台（同一数据根，另含模拟纸卷发卷端点）
 ./scripts/serve_grading.sh ./distdata
+# 补测预约/联组改签 HTTP 后台（同一数据根，复用成绩发布快照）
+./scripts/serve_makeup.sh ./distdata
 # 或：
 PYTHONPATH=. python3 -m carto.cli serve --root ./cartodata --host 127.0.0.1 --port 8000
 PYTHONPATH=. python3 -m carto.grading_server --root ./distdata --port 8010
+PYTHONPATH=. python3 -m carto.makeup_server --root ./distdata --port 8020
 ```
 
 判卷服务要求数据根已由发卷子系统完成登记与发卷确认（可用 `room issue` 模拟纸卷实发，
@@ -257,7 +264,11 @@ carto/
   grading_cli.py   questions/sheet/rule/review/score/batch/publish/publication
   grading_server.py 判卷与成绩发布 JSON HTTP API（含模拟纸卷发卷端点）
   grading_demo.py 纸卷录入 -> 判卷 -> 勘误 -> 复核 -> 发布 的可复跑叙事
-tests/            unittest 测试（地图后台 14 + 发卷 33 + 判卷/发布 28）
+  makeup.py        补测轮次、预约、联组改签方案、凭证与到场（独立 makeup.db）
+  makeup_cli.py    clock/round/book/cancel/scheme/checkin/events 命令行入口
+  makeup_server.py 补测 JSON HTTP API（默认 :8020）
+  makeup_demo.py   预约 -> 联组改签 -> 确认/拒绝/失效 -> 到场 -> 重启续办 叙事
+tests/            unittest 测试（地图后台 14 + 发卷 34 + 判卷/发布 30 + 补测 28，共 106）
 scripts/          测试、演示、服务启动脚本
 ```
 
@@ -429,6 +440,100 @@ PYTHONPATH=. python3 -m carto.grading_cli --root ./distdata publication \
 | GET | `/api/publications/{no}`、`/api/batches/{id}` | 按发布编号查回 / 查准备批次 |
 | GET | `/api/students/confirmed-issuance?roll_no=` | 教务已确认发卷（判卷门槛） |
 | POST | `/api/rooms/{issue,transfer,receive,export}`、`/api/academy/ingest` | 模拟纸卷发卷与上交流水 |
+
+## 补测预约与联组改签（`carto.makeup`）
+
+在判卷/发布服务之上新增**补测（make-up）**服务，数据落在教务目录的独立库 `makeup.db`（与 `grading.db` 并列，WAL + `synchronous=FULL`），只使用标准库 `sqlite3`。办理时间用服务端**单调不减的整数分钟**模拟，每个写调用可带 `minute` 推进时钟，也可用 `clock` 显式推进。
+
+### 轮次、名单与席位
+
+- 教务开轮时指定一个**已存在的正式成绩发布编号**和整数**总分线**；系统从该发布快照中冻结“总分**严格低于**分数线”的学生名单。之后再发布新成绩（哪怕改了分）也**不改变本轮名单**。
+- 每轮登记**至多 40 个**可单独预约席位，每席有唯一编号和所属场次的开场/结束分钟（`opens_at < closes_at`）。
+- 到某席的开场分钟即停止该席的预约和改签；场次结束仍未到场的预约在该分钟失效（状态置 `EXPIRED` 并留痕），学生可改订其他未开场席位。
+- 合资格且无有效预约的学生可预约一个空席；同一学生至多一个有效预约，**已到场不能再预约**；开场前可取消自己的预约。
+
+### 联组改签方案（最大人数 + 字典序偏好）
+
+- 教务一次提交一组**互不相同**的学生和各人按偏好排序的目标席。参与者必须持有**未开场**的有效预约、不在其他待确认方案中，且目标不得含自己的原席。
+- 目标席可以是未开场的**空席**，也可以是同组**另一名获选学生腾出的原席**——允许互换与接力链；未参加者的席位永远不能被挤走。
+- 求解器（`MakeupService._solve`）在一个服务锁 + 单事务内做带剪枝的回溯：先最大化改签人数；人数相同时按提交顺序逐人比较，越靠前的目标越优先，“不改签”排在其所有目标之后。无人能改签时**不产生任何方案或保留**（`scheme_created=false`）。
+- 只为获选人生成**一份共同的待确认方案**，列出每人的原席与目标席；方案用到的空席被保留，别人不能再预约或改签。
+
+### 截止、确认与一次性生效
+
+- 实际截止分钟 = 教务指定截止与所有获选人原席、目标席开场分钟的**最早值**；在该分钟或之后不能建立方案，到该分钟方案即失效。
+- 待确认期间原预约照常有效；其他不冲突的预约/改签照常办理。获选人可确认或拒绝，**重复确认不重复改变状态**。
+- 只有**全部获选人在截止前确认**，才在单个事务内把所有旧预约置 `SUPERSEDED` 并插入新 `HELD` 预约——外部永远看不到部分改签。有人拒绝、取消原预约或到期，整组不生效并释放保留空席；取消只取消提出者本人的预约。失效方案收到的迟到确认不能影响新方案/新预约。
+
+### 凭证与到场
+
+- 每次预约和每次成功改签都签发新的**到场凭证编号**；部分确认不签发新凭证。
+- 考务在席位 `[开场, 结束)` 窗口内凭**当前**凭证确认到场；重复办理同一次到场返回原记录（`replayed=true`）。改签生效后旧编号永久失效，即使以后又订回原席也不能用它到场。
+
+### 持久化、并发与重启
+
+- 所有写操作经同一把服务锁串行，并在 `BEGIN IMMEDIATE` 事务内落盘；序号由 `makeup_meta.id_seq` 在事务内单调分配，并发下不撞号，因此任何并发历史都能按一个先后顺序解释。
+- 全部状态（轮次、名单、席位、预约、方案、确认、到场、事件流水）都是耐久 SQLite 行；重启后待确认方案可继续确认，到期方案/预约在下次写调用时按当前分钟清扫，不暴露任何半成品。
+
+### 补测 CLI
+
+```bash
+# 推进模拟办理分钟（单调不减）
+python3 -m carto.makeup_cli --root ./distdata clock 50
+
+# 开轮：绑定正式发布编号 + 总分线 + 席位清单（JSON，最多 40 席）
+python3 -m carto.makeup_cli --root ./distdata round-open \
+  --publication-no PUB-A-2026-1 --cutoff 60 \
+  --seats '[{"seat_no":"SEAT-1","session_label":"A","opens_at":100,"closes_at":130}]' \
+  --round-id MAKEUP-1 --minute 10
+
+# 查询轮次/名单/席位、当前预约
+python3 -m carto.makeup_cli --root ./distdata round-show
+python3 -m carto.makeup_cli --root ./distdata eligible
+python3 -m carto.makeup_cli --root ./distdata seats
+python3 -m carto.makeup_cli --root ./distdata reservations --all
+python3 -m carto.makeup_cli --root ./distdata reservation --student-id S-002
+
+# 预约 / 取消（--minute 可同时推进时钟）
+python3 -m carto.makeup_cli --root ./distdata book --student-id S-002 --seat-no SEAT-1 --minute 20
+python3 -m carto.makeup_cli --root ./distdata cancel --student-id S-002 --minute 30
+
+# 联组改签：按提交顺序给每人的偏好目标；返回最大人数/字典序最优的共同方案
+python3 -m carto.makeup_cli --root ./distdata scheme-create \
+  --submissions '[{"student_id":"S-002","targets":["SEAT-3"]},{"student_id":"S-003","targets":["SEAT-1"]}]' \
+  --deadline 180 --minute 40
+python3 -m carto.makeup_cli --root ./distdata scheme-show --scheme-id SCH-00002
+python3 -m carto.makeup_cli --root ./distdata scheme-list --pending-only
+python3 -m carto.makeup_cli --root ./distdata scheme-confirm --scheme-id SCH-00002 --student-id S-002 --minute 50
+python3 -m carto.makeup_cli --root ./distdata scheme-reject  --scheme-id SCH-00002 --student-id S-003 --minute 51
+
+# 到场（窗口内凭当前凭证）、查询到场记录与事件流水
+python3 -m carto.makeup_cli --root ./distdata checkin --student-id S-002 --voucher-no VCH-MAKEUP-1-00004 --minute 110
+python3 -m carto.makeup_cli --root ./distdata checkins
+python3 -m carto.makeup_cli --root ./distdata events
+```
+
+完整可复跑脚本：[`scripts/run_makeup_demo.sh`](scripts/run_makeup_demo.sh)；叙事演示：`python3 -m carto.makeup_demo`。
+
+### 补测 HTTP API（`carto.makeup_server`，默认 :8020）
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| POST | `/api/makeup/clock` | 推进单调办理分钟 `{"minute": n}` |
+| POST | `/api/makeup/round` | 开轮（发布编号 + 总分线 + 席位，可带 `minute`） |
+| GET | `/api/makeup/round` | 当前轮次、时钟、席位、冻结名单 |
+| GET | `/api/makeup/eligible`、`/api/makeup/seats` | 合资格名单 / 席位窗口 |
+| POST | `/api/makeup/reservations` | 预约空席 `{student_id, seat_no, minute?}` |
+| GET | `/api/makeup/reservations`（`?all=1` 含历史） | 当前/全部预约 |
+| GET | `/api/makeup/reservations/student/{id}` | 某学生当前有效预约 |
+| POST | `/api/makeup/reservations/student/{id}/cancel` | 开场前取消本人预约 |
+| POST | `/api/makeup/schemes` | 提交联组改签，返回最优共同方案或 `scheme_created=false` |
+| GET | `/api/makeup/schemes`（`?pending_only=1`）、`/api/makeup/schemes/{id}` | 方案及确认进度 |
+| POST | `/api/makeup/schemes/{id}/confirmations` | 获选人确认（重复确认幂等） |
+| POST | `/api/makeup/schemes/{id}/rejections` | 获选人拒绝（整组失效） |
+| POST | `/api/makeup/checkins` | 凭当前凭证到场（重复返回原记录） |
+| GET | `/api/makeup/checkins`、`/api/makeup/checkins/student/{id}` | 到场记录 |
+| GET | `/api/makeup/events` | 耐久事件流水 |
 
 ## 实现边界
 

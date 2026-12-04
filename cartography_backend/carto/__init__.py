@@ -20,6 +20,9 @@ from .distribution import Academy, HandoffEnvelope, RoomNode
 # Post-exam grading, errata, review rounds and result publication.
 from .grading import GradingService
 
+# Make-up testing rounds: reservations, group reassignment schemes, check-in.
+from .makeup import MakeupService
+
 __all__ = [
     "ControlPlane",
     "ExamBuilder",
@@ -40,6 +43,7 @@ __all__ = [
     "RoomNode",
     "HandoffEnvelope",
     "GradingService",
+    "MakeupService",
 ]
 
 __version__ = "0.1.0"

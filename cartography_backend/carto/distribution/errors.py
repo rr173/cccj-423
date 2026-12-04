@@ -140,3 +140,84 @@ class PublicationBasisChanged(GradingError):
 
 class PublicationCorrupt(GradingError):
     """The durable publication snapshot failed its checksum."""
+
+
+# ---------------------------------------------------------------------------
+# Make-up testing rounds, reservations, group reassignments, check-in
+# ---------------------------------------------------------------------------
+
+
+class MakeupError(DistributionError):
+    """Base class for make-up testing round / reservation / scheme errors."""
+
+
+class MakeupValidationError(MakeupError, ValueError):
+    """A make-up request is not in the allowed shape."""
+
+
+class MakeupRoundAlreadyOpen(MakeupError):
+    """A make-up round for this exam is already open; only one round at a time."""
+
+
+class MakeupRoundNotOpen(MakeupError):
+    """The make-up round has not been opened yet."""
+
+
+class MakeupPublicationNotFound(MakeupError):
+    """The referenced official grade publication does not exist."""
+
+
+class MakeupSeatInvalid(MakeupError):
+    """A seat is unknown, duplicated, or has an invalid time window."""
+
+
+class MakeupSeatLimitExceeded(MakeupError):
+    """At most 40 individually bookable seats may be registered per round."""
+
+
+class StudentNotEligible(MakeupError):
+    """The student is not on the round's frozen failing-student list."""
+
+
+class SeatNotOpen(MakeupError):
+    """The seat's opening minute has arrived; booking/change is no longer allowed."""
+
+
+class SeatOccupied(MakeupError):
+    """The seat is already held by a valid reservation."""
+
+
+class SeatReserved(MakeupError):
+    """The empty seat is held for a pending reassignment scheme."""
+
+
+class NoValidReservation(MakeupError):
+    """The student has no current valid reservation to act on."""
+
+
+class StudentAlreadyCheckedIn(MakeupError):
+    """The student has already checked in and cannot book again."""
+
+
+class SchemeNotPending(MakeupError):
+    """The scheme is not in a pending-confirmation state."""
+
+
+class SchemeExpired(MakeupError):
+    """The scheme reached its effective deadline minute and is no longer valid."""
+
+
+class NotSchemeParticipant(MakeupError):
+    """The student is not one of the scheme's selected participants."""
+
+
+class SchemeAlreadyDecided(MakeupError):
+    """A participant already rejected the scheme; further confirmations are moot."""
+
+
+class CheckInWindowClosed(MakeupError):
+    """Check-in is only accepted between the seat opening and closing minute."""
+
+
+class MakeupClockError(MakeupError):
+    """The simulated processing minute cannot move backwards."""
