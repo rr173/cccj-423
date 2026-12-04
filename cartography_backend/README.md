@@ -23,6 +23,10 @@ cd /workspace/cartography_backend
 # 端到端演示：包含跨盘补正、崩溃、重启、断点续跑、旧印发号验证
 ./scripts/run_demo.sh
 
+# 断网考场发卷 + 换场交接 + 教务事后核对（纯本地、可复跑）
+./scripts/run_distribution_demo.sh
+PYTHONPATH=. python3 -m carto.distribution.demo
+
 # 全部测试（连续运行 5 次也已验证无并发 flake）
 ./scripts/run_tests.sh
 
@@ -231,9 +235,94 @@ carto/
   server.py       stdlib ThreadingHTTPServer JSON API
   cli.py          init/exam/correct/recover/status/serve/demo
   demo.py         可运行的完整教学叙事
-tests/            unittest 测试
+  distribution/   断网考场发卷、换场交接、教务事后核对
+    room.py       每考场独立 SQLite：发卷/换场/接收/幂等/流水
+    academy.py    教务独立库：乱序摄入、待核->确认、异常对账
+    handoff.py    签名交接信封（sha256 + HMAC）与文件读写
+    cli.py        academy/room 命令行入口
+    demo.py       可复跑的离线端到端叙事
+    errors.py     发卷/交接领域错误
+tests/            unittest 测试（地图后台 14 个 + 发卷子系统 33 个）
 scripts/          测试、演示、服务启动脚本
 ```
+
+## 断网考场发卷与换场交接（`carto.distribution`）
+
+在地图后台之外新增一套**完全离线**的发卷子系统，模拟监考端与文件交接，全程不依赖网络、不共享存储，只用 Python 标准库（含 `sqlite3`）。
+
+### 数据布局与自治边界
+
+```text
+<root>/
+  academy/academy.db                 教务端自己的持久化库
+  academy/bundle-inbox/              各考场事后上交的流水包
+  rooms/<room_id>/room.db            每个考场独立的 SQLite（独立目录、独立锁）
+  rooms/<room_id>/inbox/             收到的交接信封（本考场自己留存）
+  rooms/<room_id>/outbox/            生成的交接信封
+  rooms/<room_id>/bundles/           本考场独立上交流水
+```
+
+- 每个考场用各自的持久化数据运行；断网时不访问教务端，考场之间也不共享存储，只交换签名 JSON 交接文件。
+- 登记时记录学生、初始考场、指定印发号（钉住的地图版），以及每个考场实有纸卷的唯一卷号与印发号。地图之后继续补正，手里的纸卷仍按登记时的印发号/地图版处理。
+
+### 发卷四项同时核对（在一个 `BEGIN IMMEDIATE` 事务内）
+
+`room issue` 必须同时满足，否则监考端当场得到明确拒绝原因：
+
+1. 学生当前**由本考场负责**（换场交出后即停发）；
+2. 请求的**印发号与登记相符**；
+3. 纸卷**在本考场库存**且属于该印发号；
+4. 纸卷**尚未发出**，且该学生尚未领卷。
+
+数据库约束与事务共同保证：**一名学生只能领一张、同一卷号只能发一次**；发卷与换场争用同一学生时至多一项成功，未涉及学生继续办理。
+
+### 调用方编号（幂等）
+
+发卷、换场、接收都带 `--caller-ref`（调用方编号）：
+
+- 同编号 + 同内容：重启或回复丢失后重放，取回**原结果或原交接文件**，不产生第二条流水；
+- 同编号 + 不同内容：直接 `IdempotencyConflict` 拒绝；
+- 被规则拒绝的调用不占用编号，可用同一编号修正后重试。
+
+### 换场交接与文件重放
+
+- `room transfer` 只允许**未领卷**学生；生成带 `sha256` 校验和 + HMAC 签名的信封文件，旧考场随即停发该生。
+- `room receive` 校验信封种类、考试绑定、校验和、HMAC、目标考场，并按 `previous_handoff_id` 校验交接链；新考场接收后用**自己的库存**发卷，也可继续把学生交接到下一考场。
+- 旧交接文件再次送达（哪怕换调用方编号）会被链头去重拒绝，**不能恢复已经交出的发卷资格**；篡改/伪造/错考试的信封一律拒绝。
+
+### 教务事后核对（乱序、重传安全）
+
+- 各考场可独立 `room export` 签名流水包，教务端 `academy ingest` 接收，**允许先收到发卷或后续换场、再收到先前交接**。
+- 摄入按 `(考场, 事件 id)` 幂等；依据未齐的发卷显示 **待核 `PENDING_REVIEW`**，交接链补全后自动转 **已确认 `CONFIRMED`**，给出学生、卷号、印发号、实际发卷考场、钉住地图版和完整换场经过。
+- 重传或改变到达顺序不会制造第二次发卷，也不会改掉已确认结果；双发、卷号复用、错库存、印发号不符、无 custody 等记为永久 **异常 `ANOMALY`**；从无发卷记录的学生显示 **未收到发卷记录 `NO_RECORD`**。
+
+### 发卷子系统 CLI
+
+```bash
+# 1) 教务登记并下发各考场独立库（清单见 examples/distribution-manifest.json）
+PYTHONPATH=. python3 -m carto.distribution.cli --root ./distdata \
+  academy provision --manifest examples/distribution-manifest.json
+
+# 2) 考场发卷（带调用方编号）
+PYTHONPATH=. python3 -m carto.distribution.cli --root ./distdata \
+  room issue --room R1 --caller-ref CALL-1 \
+  --student-id S-001 --issue-no PRINT-2026-A --roll-no P-A-001
+
+# 3) 换场：生成签名信封 -> 新考场接收 -> 用新考场库存发卷
+PYTHONPATH=. python3 -m carto.distribution.cli --root ./distdata \
+  room transfer --room R2 --caller-ref CALL-2 --student-id S-003 --to-room R3
+PYTHONPATH=. python3 -m carto.distribution.cli --root ./distdata \
+  room receive --room R3 --caller-ref CALL-3 --envelope <交接文件路径>
+
+# 4) 各考场独立上交流水，教务端乱序摄入并核对
+PYTHONPATH=. python3 -m carto.distribution.cli --root ./distdata room export --room R3
+PYTHONPATH=. python3 -m carto.distribution.cli --root ./distdata academy ingest --bundle <流水包路径>
+PYTHONPATH=. python3 -m carto.distribution.cli --root ./distdata academy student --student-id S-003
+PYTHONPATH=. python3 -m carto.distribution.cli --root ./distdata academy roll --roll-no P-B-003
+PYTHONPATH=. python3 -m carto.distribution.cli --root ./distdata academy summary
+```
+
+完整可复跑脚本：[`scripts/run_distribution_demo.sh`](scripts/run_distribution_demo.sh)；叙事演示：`python3 -m carto.distribution.demo`。
 
 ## 实现边界
 

@@ -1,0 +1,23 @@
+{
+  "exam_id": "EXAM-CARTO-2026-FINAL",
+  "students": [
+    {"student_id": "S-001", "issue_no": "PRINT-2026-A", "initial_room": "R1", "map_edition_id": "v0"},
+    {"student_id": "S-002", "issue_no": "PRINT-2026-A", "initial_room": "R1", "map_edition_id": "v0"},
+    {"student_id": "S-003", "issue_no": "PRINT-2026-B", "initial_room": "R2", "map_edition_id": "v0"},
+    {"student_id": "S-004", "issue_no": "PRINT-2026-B", "initial_room": "R2", "map_edition_id": "v0"},
+    {"student_id": "S-005", "issue_no": "PRINT-2026-C", "initial_room": "R3", "map_edition_id": "v0"}
+  ],
+  "rolls": [
+    {"roll_no": "P-A-001", "issue_no": "PRINT-2026-A", "room_id": "R1"},
+    {"roll_no": "P-A-002", "issue_no": "PRINT-2026-A", "room_id": "R1"},
+    {"roll_no": "P-B-001", "issue_no": "PRINT-2026-B", "room_id": "R2"},
+    {"roll_no": "P-B-002", "issue_no": "PRINT-2026-B", "room_id": "R2"},
+    {"roll_no": "P-B-003", "issue_no": "PRINT-2026-B", "room_id": "R3"},
+    {"roll_no": "P-C-001", "issue_no": "PRINT-2026-C", "room_id": "R3"}
+  ],
+  "map_issues": [
+    {"issue_no": "PRINT-2026-A", "map_edition_id": "v0", "note": "登记时钉住的地图版，之后补正不影响手里纸卷"},
+    {"issue_no": "PRINT-2026-B", "map_edition_id": "v0", "note": "登记时钉住的地图版"},
+    {"issue_no": "PRINT-2026-C", "map_edition_id": "v0", "note": "登记时钉住的地图版"}
+  ]
+}

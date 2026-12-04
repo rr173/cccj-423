@@ -4,5 +4,6 @@ __pycache__/
 .venv/
 venv/
 cartodata/
+distdata/
 *.tmp
 /tmp/

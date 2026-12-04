@@ -14,6 +14,9 @@ from .model import (
 )
 from .pagers import CrashPlan, Pager
 
+# Offline paper distribution / room handoff subsystem.
+from .distribution import Academy, HandoffEnvelope, RoomNode
+
 __all__ = [
     "ControlPlane",
     "ExamBuilder",
@@ -30,6 +33,9 @@ __all__ = [
     "DELETE",
     "CORRECTION_COMMITTED",
     "ExamPaper",
+    "Academy",
+    "RoomNode",
+    "HandoffEnvelope",
 ]
 
 __version__ = "0.1.0"
